@@ -5,6 +5,9 @@ import { FolderSuggest } from "./ui/folder-suggest";
 import { TMDB_LANGUAGES, DEFAULT_TMDB_LANGUAGE } from "./tmdb/languages";
 import type { LogEntry } from "./activity-log";
 import { MigrateModal } from "./modals/migrate-modal";
+import { TraktAuthModal } from "./modals/trakt-auth-modal";
+import { isDeviceAutoPollEnabled, setDeviceAutoPollEnabled } from "./trakt/poller";
+import { DEFAULT_TRAKT_SETTINGS, DEFAULT_TRAKT_SYNC_STATE, type TraktSettings } from "./trakt/types";
 
 export interface MarathonerSettings {
 	tmdbApiKey: string;
@@ -30,6 +33,7 @@ export interface MarathonerSettings {
 	storeImagesLocally: boolean;
 	imagesFolder: string;
 	activityLog: LogEntry[]; // most-recent-first, capped - see activity-log.ts
+	trakt: TraktSettings;
 }
 
 export const DEFAULT_SETTINGS: MarathonerSettings = {
@@ -56,6 +60,7 @@ export const DEFAULT_SETTINGS: MarathonerSettings = {
 	storeImagesLocally: false,
 	imagesFolder: "Marathoner/Assets",
 	activityLog: [],
+	trakt: DEFAULT_TRAKT_SETTINGS,
 };
 
 export class MarathonerSettingTab extends PluginSettingTab {
@@ -276,5 +281,208 @@ export class MarathonerSettingTab extends PluginSettingTab {
 					new MigrateModal(this.app, this.plugin).open();
 				})
 			);
+
+		this.renderTraktSection(containerEl);
+	}
+
+	private renderTraktSection(containerEl: HTMLElement): void {
+		const trakt = this.plugin.settings.trakt;
+		const isConnected = Boolean(trakt.tokens?.accessToken);
+
+		containerEl.createEl("h3", { text: "Trakt sync" });
+		containerEl.createEl("p", {
+			text: "Incrementally sync new Trakt watch history into your Marathoner notes (one-way Trakt to Marathoner).",
+			cls: "setting-item-description",
+		});
+
+		new Setting(containerEl)
+			.setName("Trakt Client ID")
+			.setDesc("Create an OAuth app at trakt.tv/oauth/applications and paste its Client ID here.")
+			.addText((text) =>
+				text
+					.setPlaceholder("Client ID")
+					.setValue(trakt.clientId)
+					.onChange(async (value) => {
+						trakt.clientId = value.trim();
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Trakt Client Secret")
+			.setDesc("Optional for device-only apps, or required if your Trakt app enforces a client secret.")
+			.addText((text) => {
+				text.inputEl.type = "password";
+				text
+					.setPlaceholder("Client Secret")
+					.setValue(trakt.clientSecret)
+					.onChange(async (value) => {
+						trakt.clientSecret = value.trim();
+						await this.plugin.saveSettings();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("Trakt account")
+			.setDesc(isConnected ? "Connected to Trakt." : "Not connected.")
+			.addButton((btn) => {
+				if (isConnected) {
+					btn
+						.setButtonText("Disconnect")
+						.setWarning()
+						.onClick(async () => {
+							btn.setDisabled(true);
+							await this.plugin.traktAuth.revokeTokens();
+							new Notice("Disconnected from Trakt.");
+							this.display();
+						});
+				} else {
+					btn
+						.setButtonText("Connect")
+						.setCta()
+						.onClick(() => {
+							if (!trakt.clientId.trim()) {
+								new Notice("Enter your Trakt Client ID first.");
+								return;
+							}
+							new TraktAuthModal(this.app, this.plugin, () => this.display()).open();
+						});
+				}
+			});
+
+		new Setting(containerEl)
+			.setName("Enable automatic background polling on this device")
+			.setDesc(
+				"Stored locally on this device only (not synced across iCloud/vault devices) to prevent multi-device OAuth token races and note conflict copies."
+			)
+			.addToggle((toggle) =>
+				toggle.setValue(isDeviceAutoPollEnabled()).onChange((value) => {
+					setDeviceAutoPollEnabled(value);
+					new Notice(
+						value
+							? "Trakt automatic background polling enabled on this device."
+							: "Trakt automatic background polling disabled on this device."
+					);
+				})
+			);
+
+		new Setting(containerEl)
+			.setName("Poll interval (minutes)")
+			.setDesc("How often this device checks Trakt for new watch activity (minimum 5 minutes, default 15).")
+			.addText((text) =>
+				text
+					.setPlaceholder("15")
+					.setValue(String(trakt.pollIntervalMinutes))
+					.onChange(async (value) => {
+						const parsed = Number.parseInt(value.trim(), 10);
+						if (!Number.isFinite(parsed)) return;
+						trakt.pollIntervalMinutes = Math.max(5, parsed);
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Auto-create missing notes")
+			.setDesc("Automatically create and enrich new Marathoner notes via TMDB when Trakt reports a title not yet in your library.")
+			.addToggle((toggle) =>
+				toggle.setValue(trakt.autoCreateMissingNotes).onChange(async (value) => {
+					trakt.autoCreateMissingNotes = value;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName("Manual sync & cursor")
+			.setDesc(
+				trakt.state.historyCursor
+					? `Current cursor: ${trakt.state.historyCursor}`
+					: "No history cursor set yet."
+			)
+			.addButton((btn) =>
+				btn.setButtonText("Sync now").onClick(async () => {
+					btn.setDisabled(true);
+					const result = await this.plugin.traktPoller.syncNow({ force: true });
+					if (result.status === "not_connected") {
+						new Notice("Connect your Trakt account first.");
+					} else if (result.status === "already_running") {
+						new Notice("A Trakt sync is already in progress.");
+					} else if (result.status === "error") {
+						new Notice(`Trakt sync failed: ${result.error ?? "Unknown error"}`);
+					} else if (result.status === "no_changes") {
+						new Notice("Trakt sync: no new watch activity.");
+					} else {
+						new Notice(`Trakt sync complete: ${result.processed} updated, ${result.skipped} skipped.`);
+					}
+					btn.setDisabled(false);
+					this.display();
+				})
+			)
+			.addButton((btn) =>
+				btn.setButtonText("Reset cursor").onClick(async () => {
+					trakt.state = {
+						...DEFAULT_TRAKT_SYNC_STATE,
+						historyCursor: new Date().toISOString(),
+						seenHistoryIds: [],
+					};
+					await this.plugin.saveSettings();
+					new Notice("Trakt sync cursor reset to now (forward-only).");
+					this.display();
+				})
+			);
+
+		let backfillDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+		const backfillSetting = new Setting(containerEl)
+			.setName("Backfill from date")
+			.setDesc(
+				"Pull watch history starting from an earlier date (useful for watches backdated on Trakt before your current cursor). Existing entries are deduplicated."
+			);
+		const backfillInput = backfillSetting.controlEl.createEl("input", {
+			type: "date",
+			value: backfillDate,
+		}) as HTMLInputElement;
+		backfillInput.addEventListener("change", () => {
+			backfillDate = backfillInput.value;
+		});
+		backfillSetting.addButton((btn) =>
+			btn.setButtonText("Backfill").onClick(async () => {
+				if (!/^\d{4}-\d{2}-\d{2}$/.test(backfillDate)) {
+					new Notice("Choose a valid YYYY-MM-DD start date.");
+					return;
+				}
+				btn.setDisabled(true);
+				const notice = new Notice(`Backfilling Trakt history since ${backfillDate}...`, 0);
+				const result = await this.plugin.traktPoller.syncNow({
+					force: true,
+					backfillStartAt: `${backfillDate}T00:00:00.000Z`,
+				});
+				notice.hide();
+				if (result.status === "not_connected") {
+					new Notice("Connect your Trakt account first.");
+				} else if (result.status === "already_running") {
+					new Notice("A Trakt sync is already in progress.");
+				} else if (result.status === "error") {
+					new Notice(`Trakt backfill failed: ${result.error ?? "Unknown error"}`);
+				} else {
+					new Notice(`Trakt backfill complete: ${result.processed} updated, ${result.skipped} skipped.`);
+				}
+				btn.setDisabled(false);
+				this.display();
+			})
+		);
+
+		const lastSyncLabel = trakt.state.lastSuccessfulSyncAt
+			? new Date(trakt.state.lastSuccessfulSyncAt).toLocaleString()
+			: "Never";
+		containerEl.createEl("p", {
+			text: `Last successful Trakt sync: ${lastSyncLabel}`,
+			cls: "setting-item-description",
+		});
+
+		if (trakt.state.lastError) {
+			containerEl.createEl("p", {
+				text: `Last Trakt error: ${trakt.state.lastError}`,
+				cls: "setting-item-description mod-warning",
+			});
+		}
 	}
 }

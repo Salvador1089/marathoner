@@ -19,6 +19,11 @@ import { getLibraryEntries, type LibraryEntry } from "./notes";
 import { pushLogEntry } from "./activity-log";
 import { ensureImageCached, isImageCached, type ImageKind } from "./image-cache";
 import { ensureFolderExists } from "./vault-helpers";
+import { TraktAuthManager } from "./trakt/auth";
+import { TraktClient } from "./trakt/client";
+import { TraktPoller } from "./trakt/poller";
+import { TraktReconciler, createObsidianReconcilerAdapter } from "./trakt/reconciler";
+import { mergeTraktSettings } from "./trakt/types";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const IMAGE_CACHE_CONCURRENCY = 4;
@@ -32,6 +37,8 @@ interface ImageCacheTask {
 export default class MarathonerPlugin extends Plugin {
 	settings!: MarathonerSettings;
 	tmdb!: TmdbClient;
+	traktAuth!: TraktAuthManager;
+	traktPoller!: TraktPoller;
 	isRefreshing = false;
 	isCachingImages = false;
 	private imageCacheGeneration = 0;
@@ -39,6 +46,7 @@ export default class MarathonerPlugin extends Plugin {
 	async onload() {
 		await this.loadSettings();
 		this.tmdb = this.createTmdbClient();
+		this.initTraktSync();
 
 		this.addSettingTab(new MarathonerSettingTab(this.app, this));
 
@@ -100,6 +108,33 @@ export default class MarathonerPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "trakt-sync-now",
+			name: "Trakt: Sync watch history now",
+			callback: async () => {
+				const result = await this.traktPoller.syncNow({ force: true });
+				if (result.status === "not_connected") {
+					new Notice("Trakt is not connected. Configure it in Settings > Marathoner.");
+				} else if (result.status === "already_running") {
+					new Notice("A Trakt sync is already in progress.");
+				} else if (result.status === "error") {
+					new Notice(`Trakt sync failed: ${result.error ?? "Unknown error"}`);
+				} else if (result.status === "no_changes") {
+					new Notice("Trakt sync: no new watch activity.");
+				} else {
+					new Notice(`Trakt sync complete: ${result.processed} updated, ${result.skipped} skipped.`);
+				}
+			},
+		});
+
+		// Check once per minute; TraktPoller.maybeAutoPoll() enforces the device-local
+		// opt-in flag, connection state, and configured pollIntervalMinutes.
+		this.registerInterval(
+			window.setInterval(() => {
+				void this.traktPoller.maybeAutoPoll();
+			}, 60_000)
+		);
+
 		// Deferred until after startup - never block Obsidian's boot on network calls.
 		this.app.workspace.onLayoutReady(() => {
 			void this.runStartupTasks();
@@ -120,6 +155,7 @@ export default class MarathonerPlugin extends Plugin {
 		// the whole thing, leaving any shelf toggle added in a later version
 		// (like the per-status ones) undefined instead of defaulting to visible.
 		this.settings.visibleShelves = Object.assign({}, DEFAULT_SETTINGS.visibleShelves, data?.visibleShelves);
+		this.settings.trakt = mergeTraktSettings(data?.trakt);
 	}
 
 	async saveSettings() {
@@ -129,6 +165,29 @@ export default class MarathonerPlugin extends Plugin {
 
 	private createTmdbClient(): TmdbClient {
 		return new TmdbClient(this.settings.tmdbApiKey, this.settings.tmdbLanguage);
+	}
+
+	private initTraktSync(): void {
+		this.traktAuth = new TraktAuthManager({
+			getSettings: () => this.settings.trakt,
+			saveSettings: () => this.saveData(this.settings),
+			notify: (message) => new Notice(message),
+		});
+
+		const traktClient = new TraktClient({
+			getClientId: () => this.settings.trakt.clientId,
+			getAccessToken: () => this.traktAuth.getValidAccessToken(),
+			pluginVersion: this.manifest.version,
+		});
+
+		const traktReconciler = new TraktReconciler(createObsidianReconcilerAdapter(this.app, this));
+
+		this.traktPoller = new TraktPoller({
+			getSettings: () => this.settings.trakt,
+			saveSettings: () => this.saveData(this.settings),
+			client: traktClient,
+			reconciler: traktReconciler,
+		});
 	}
 
 	private async runStartupTasks(): Promise<void> {
