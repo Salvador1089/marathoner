@@ -430,6 +430,46 @@ export class MarathonerSettingTab extends PluginSettingTab {
 				})
 			);
 
+		let backfillDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+		const backfillSetting = new Setting(containerEl)
+			.setName("Backfill from date")
+			.setDesc(
+				"Pull watch history starting from an earlier date (useful for watches backdated on Trakt before your current cursor). Existing entries are deduplicated."
+			);
+		const backfillInput = backfillSetting.controlEl.createEl("input", {
+			type: "date",
+			value: backfillDate,
+		}) as HTMLInputElement;
+		backfillInput.addEventListener("change", () => {
+			backfillDate = backfillInput.value;
+		});
+		backfillSetting.addButton((btn) =>
+			btn.setButtonText("Backfill").onClick(async () => {
+				if (!/^\d{4}-\d{2}-\d{2}$/.test(backfillDate)) {
+					new Notice("Choose a valid YYYY-MM-DD start date.");
+					return;
+				}
+				btn.setDisabled(true);
+				const notice = new Notice(`Backfilling Trakt history since ${backfillDate}...`, 0);
+				const result = await this.plugin.traktPoller.syncNow({
+					force: true,
+					backfillStartAt: `${backfillDate}T00:00:00.000Z`,
+				});
+				notice.hide();
+				if (result.status === "not_connected") {
+					new Notice("Connect your Trakt account first.");
+				} else if (result.status === "already_running") {
+					new Notice("A Trakt sync is already in progress.");
+				} else if (result.status === "error") {
+					new Notice(`Trakt backfill failed: ${result.error ?? "Unknown error"}`);
+				} else {
+					new Notice(`Trakt backfill complete: ${result.processed} updated, ${result.skipped} skipped.`);
+				}
+				btn.setDisabled(false);
+				this.display();
+			})
+		);
+
 		const lastSyncLabel = trakt.state.lastSuccessfulSyncAt
 			? new Date(trakt.state.lastSuccessfulSyncAt).toLocaleString()
 			: "Never";
